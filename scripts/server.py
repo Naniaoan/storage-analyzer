@@ -6,7 +6,7 @@ interactive report, and exposes POST /action to move green-tier paths to Trash
 or delete them outright. Stop with Ctrl+C.
 
 Usage:
-    server.py <analysis.json>
+    server.py <analysis.json> [--open-only] [--export-static <report.html>] [--no-browser]
 
 SAFETY MODEL — read before changing:
 - Allowlist: only paths listed in this report's green items `trash_paths` are
@@ -18,6 +18,7 @@ SAFETY MODEL — read before changing:
 - Two modes: "trash" (Finder -> Trash, reversible) and "rm" (immediate,
   irreversible). The browser confirms each action before sending.
 """
+import argparse
 import json
 import os
 import secrets
@@ -27,12 +28,15 @@ import sys
 import time
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from build_report import prepare_report
+from urllib.parse import parse_qs
+from pathlib import Path
+from build_report import prepare_report, render_report
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 TEMPLATE = os.path.join(HERE, "..", "assets", "report_template.html")
 HOME = os.path.realpath(os.path.expanduser("~"))
 TOKEN = secrets.token_urlsafe(24)
+OPEN_ONLY = False
 
 DATA = {}
 TPL = ""
@@ -73,6 +77,10 @@ def load(src):
             rp = expand(p)
             if os.path.exists(rp):
                 open_allow.add(rp)
+    for folder in data["folder_locations"].values():
+        destination = folder["path"]
+        if any(destination == base or destination.startswith(base + os.sep) for base in (HOME, "/Applications")):
+            open_allow.add(destination)
     return data, tpl, rm_allow, trash_allow, open_allow
 
 
@@ -135,6 +143,8 @@ def hard_delete(path):
 
 
 def open_in_file_manager(path):
+    if not os.path.exists(path):
+        raise FileNotFoundError("该位置已不存在，请重新扫描。")
     # 非破坏性：在访达 / 资源管理器里打开该位置，方便用户自己审查删除
     target = path if os.path.isdir(path) else os.path.dirname(path)
     if sys.platform == "darwin":
@@ -146,7 +156,7 @@ def open_in_file_manager(path):
             return
         # 普通文件夹：先试直接打开看内容；沙盒容器（如微信）open 会报 -10814，
         # 退回 open -R 在父目录里选中它。两者都失败才算错。
-        r = subprocess.run(["open", target], capture_output=True, text=True)
+        r = subprocess.run(["open", "-a", "Finder", target], capture_output=True, text=True)
         if r.returncode != 0:
             r2 = subprocess.run(["open", "-R", target], capture_output=True, text=True)
             if r2.returncode != 0:
@@ -171,21 +181,23 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         if self.path in ("/", "/index.html"):
-            blob = json.dumps(DATA, ensure_ascii=False)
-            cfg = json.dumps({"token": TOKEN, "endpoint": "/action"})
-            html = TPL.replace("__REPORT_DATA__", blob).replace("__DELETE_CONFIG__", cfg)
+            cfg = {"token": TOKEN, "endpoint": "/action", "openPaths": sorted(OPEN_ALLOW)}
+            html = render_report(TPL, DATA, actions=cfg)
             self._send(200, html, "text/html; charset=utf-8")
         else:
             self._send(404, "not found", "text/plain")
 
     def do_POST(self):
-        if self.path != "/action":
+        if self.path not in ("/action", "/reveal"):
             self._send(404, json.dumps({"ok": False, "error": "not found"}))
             return
         # DNS-rebinding guard: only accept local Host
         host = (self.headers.get("Host") or "").split(":")[0]
         if host not in ("127.0.0.1", "localhost"):
             self._send(403, json.dumps({"ok": False, "error": "host 不被允许"}))
+            return
+        if self.path == "/reveal":
+            self.reveal_folder()
             return
         n = int(self.headers.get("Content-Length", 0))
         try:
@@ -197,6 +209,9 @@ class Handler(BaseHTTPRequestHandler):
             self._send(403, json.dumps({"ok": False, "error": "token 校验失败"}))
             return
         mode = req.get("mode")
+        if OPEN_ONLY and mode != "open":
+            self._send(403, json.dumps({"ok": False, "error": "本报告只允许打开文件夹"}))
+            return
         allow = {"rm": RM_ALLOW, "trash": TRASH_ALLOW, "open": OPEN_ALLOW}.get(mode)
         if allow is None:
             self._send(400, json.dumps({"ok": False, "error": "未知操作"}))
@@ -228,19 +243,69 @@ class Handler(BaseHTTPRequestHandler):
         self._send(200, json.dumps({"ok": True, "done": done}))
 
 
+    def reveal_folder(self):
+        if not OPEN_ONLY or self.headers.get_content_type() != "application/x-www-form-urlencoded":
+            self._send(403, "仅本机只读报告可以打开文件夹", "text/plain; charset=utf-8")
+            return
+        try:
+            n = int(self.headers.get("Content-Length", "0"))
+            if not 0 < n <= 32768:
+                raise ValueError("invalid request size")
+            req = parse_qs(self.rfile.read(n).decode("utf-8"), max_num_fields=2, strict_parsing=True)
+            token, = req["token"]
+            path, = req["path"]
+        except (KeyError, ValueError):
+            self._send(400, "请求格式错误", "text/plain; charset=utf-8")
+            return
+        rp = expand(path)
+        if token != TOKEN or rp not in OPEN_ALLOW:
+            self._send(403, "该目录未获准打开，请刷新报告。", "text/plain; charset=utf-8")
+            return
+        if not any(rp == base or rp.startswith(base + os.sep) for base in (HOME, "/Applications")):
+            self._send(403, "路径越界", "text/plain; charset=utf-8")
+            return
+        try:
+            open_in_file_manager(rp)
+        except OSError as e:
+            self._send(500, str(e), "text/plain; charset=utf-8")
+            return
+        self._send(204, "")
+
+
 def main():
-    if len(sys.argv) < 2:
-        print(__doc__)
-        sys.exit(1)
-    global DATA, TPL, RM_ALLOW, TRASH_ALLOW, OPEN_ALLOW
-    DATA, TPL, RM_ALLOW, TRASH_ALLOW, OPEN_ALLOW = load(sys.argv[1])
-    srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("analysis")
+    parser.add_argument("--port", type=int, default=0)
+    parser.add_argument("--export-static", type=Path, help="Save a local report with Finder shortcuts")
+    parser.add_argument("--open-only", action="store_true", help="Serve folder shortcuts without write actions")
+    parser.add_argument("--no-browser", action="store_true", help="Print the address without launching a browser")
+    args = parser.parse_args()
+    if args.export_static and not args.open_only:
+        parser.error("--export-static requires --open-only")
+    global DATA, TPL, RM_ALLOW, TRASH_ALLOW, OPEN_ALLOW, OPEN_ONLY
+    DATA, TPL, RM_ALLOW, TRASH_ALLOW, OPEN_ALLOW = load(args.analysis)
+    OPEN_ONLY = args.open_only
+    if OPEN_ONLY:
+        for tier in ("green", "yellow"):
+            for item in DATA.get(tier, []):
+                item.pop("trash_paths", None)
+                item.pop("commands", None)
+        RM_ALLOW.clear()
+        TRASH_ALLOW.clear()
+    srv = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
     port = srv.server_address[1]
     url = "http://127.0.0.1:%d/" % port
+    if args.export_static:
+        cfg = {"token": TOKEN, "endpoint": url + "reveal", "openPaths": sorted(OPEN_ALLOW)}
+        args.export_static.write_text(render_report(TPL, DATA, finder=cfg), encoding="utf-8")
     print("报告服务已启动：" + url)
-    print("绿灯可删 %d 项 | 橙灯可移废纸篓/打开文件夹 %d 项 | 页面上点" % (len(RM_ALLOW), len(TRASH_ALLOW) - len(RM_ALLOW)))
+    if OPEN_ONLY:
+        print(f"访达或资源管理器可打开 {len(OPEN_ALLOW)} 处位置")
+    else:
+        print(f"直接删除 {len(RM_ALLOW)} 项 | 移到废纸篓 {len(TRASH_ALLOW)} 项 | 打开位置 {len(OPEN_ALLOW)} 处")
     print("用完按 Ctrl+C 停止服务（服务关掉后按钮即失效）")
-    webbrowser.open(url)
+    if not args.no_browser:
+        webbrowser.open(url)
     try:
         srv.serve_forever()
     except KeyboardInterrupt:

@@ -28,13 +28,56 @@ These fields are visible in the report; findings are evidence, not extra totals.
 """
 import json
 import os
+import re
 import sys
 import hashlib
 import time
 import copy
+from pathlib import Path
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 TEMPLATE = os.path.join(HERE, "..", "assets", "report_template.html")
+
+
+def folder_locations(data):
+    rows = [*data.get("top5", []), *data.get("object_decisions", [])]
+    for tier in ("green", "yellow", "red"):
+        for card in data.get(tier, []):
+            rows.extend(card.get("findings") or ())
+    values = [row.get("path") for row in rows]
+    values.extend(path for row in rows for path in (row.get("member_paths") or ()))
+    folders = {}
+    for value in dict.fromkeys(values):
+        if not isinstance(value, str):
+            continue
+        path = Path(value)
+        if not path.is_absolute() or path.drive.startswith(chr(92) * 2):
+            continue
+        try:
+            if path.is_dir():
+                folder = path.resolve(strict=True)
+            elif path.is_file():
+                folder = path.parent.resolve(strict=True)
+            else:
+                continue
+            folders[value] = {"path": str(folder)}
+        except (OSError, RuntimeError, ValueError):
+            continue
+    return folders
+
+
+def report_json(data):
+    return json.dumps(data, ensure_ascii=False).replace("<", "\\u003c")
+
+
+def render_report(template, data, actions=None, finder=None):
+    values = {
+        "__REPORT_DATA__": data,
+        "__DELETE_CONFIG__": actions,
+        "__FINDER_CONFIG__": finder,
+    }
+    return re.sub(r"__REPORT_DATA__|__DELETE_CONFIG__|__FINDER_CONFIG__",
+                  lambda match: report_json(values[match.group()]), template)
 
 
 def prepare_report(data):
@@ -93,6 +136,7 @@ def prepare_report(data):
     data.setdefault("summary", {}).setdefault("priority", []).insert(
         0, "扫描快照：" + str(data.get("generated_at", "未知")) +
         "。这是扫描时点的分析，不是当前实时状态；任何清理、安装或数据变化后须重新扫描并重建建议。")
+    data["folder_locations"] = folder_locations(data)
     return data
 
 
@@ -109,9 +153,7 @@ def main():
     with open(TEMPLATE, "r", encoding="utf-8") as f:
         tpl = f.read()
 
-    blob = json.dumps(data, ensure_ascii=False)
-    # 静态报告不带删除能力（DELETE=null），删除按钮只在 server.py 服务时出现
-    html = tpl.replace("__REPORT_DATA__", blob).replace("__DELETE_CONFIG__", "null")
+    html = render_report(tpl, data)
 
     with open(out, "w", encoding="utf-8") as f:
         f.write(html)

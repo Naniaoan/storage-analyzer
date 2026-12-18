@@ -4,12 +4,14 @@
 
 [上游项目](https://github.com/KKKKhazix/khazix-skills) · [原始 Skill](https://github.com/KKKKhazix/khazix-skills/tree/main/storage-analyzer) · [来源与改动](UPSTREAM.md)
 
-面向 macOS / Windows 的磁盘分析 Skill：找占用大户、深入大目录、识别疑似卸载残留，并把报告整理为用户可判断的具体文件和子功能。
+面向 macOS / Windows 的磁盘分析 Skill：找占用大户、深入大目录、识别疑似卸载残留，并给出面向具体文件和子功能的清理建议。支持一次性报告和已授权的定时维护。
 
 ## 优化了什么
 
 - **从大目录深入具体对象**：识别大文件、工具版本、模型、附件、数据库、虚拟机和临时资源包，而不是只列目录排行榜。
 - **按对象给建议**：默认展示具体内容、大小、建议、清理代价与下一步；父目录和完整核验折叠为背景。
+- **报告快捷操作**：在访达或资源管理器中打开目标目录，或复制带有路径与核验要求的提示词给自己的 AI。
+- **可复用的清理流程**：通过只读预查识别可重建的 macOS 应用缓存并检查占用，已授权时移到废纸篓。定时运行可读取 JSON 结果。
 - **浏览器缓存按站点识别**：从 CacheStorage 索引提取站点线索，让用户按站点判断离线资源是否需要保留。
 - **卸载残留与时间证据**：分别核对应用元信息、安装副本、进程、共享组件与内部修改时间，区分已确认事实和待核项。
 - **保留决定和快照校验**：用户明确保留的对象、依赖未核清对象和来源不匹配/过期的报告禁用相应清理入口；避免父子重复计数。
@@ -41,9 +43,20 @@ Agent 读取概览、深查和依赖证据后，编写 analysis JSON（结构见
 
 ```bash
 python3 scripts/build_report.py /tmp/storage_analysis.json /tmp/storage-report.html
-# 可选本机操作服务；用户点击并确认才执行白名单内动作
-python3 scripts/server.py /tmp/storage_analysis.json
+# 仅开放系统文件夹快捷操作，并导出带按钮的本地 HTML
+python3 scripts/server.py /tmp/storage_analysis.json --open-only --export-static /tmp/storage-report.html
 ```
+
+文件夹按钮依赖正在运行的本机报告服务。单独生成的 HTML 仍可复制对象提示词。
+
+macOS 缓存执行器默认只读。确认授权及应用范围后再加 `--apply`，可重复传入 `--app` 筛选应用。
+
+```bash
+python3 scripts/clean_macos_caches.py
+python3 scripts/clean_macos_caches.py --app wework --app wechat
+```
+
+定时任务每次应从新的扫描执行，使用[清理执行工作流](references/cleanup-execution.md)中的占用检查、应用内清理和复核步骤。技能由运行它的 Agent 或调度器调用。
 
 `scan.py` 不会独立完成全部语义分析，服务也不是实时扫描器。重新扫描需重新采集证据、生成分析与报告。Windows 代码路径保留，但本衍生版本尚未经真实 Windows 环境端到端验证。
 
