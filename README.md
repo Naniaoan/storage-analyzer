@@ -54,6 +54,7 @@ macOS 缓存执行器默认只读。确认授权及应用范围后再加 `--appl
 ```bash
 python3 scripts/clean_macos_caches.py
 python3 scripts/clean_macos_caches.py --app wework --app wechat
+python3 scripts/clean_macos_caches.py --app dingtalk --app lark
 ```
 
 定时任务每次应从新的扫描执行，使用[清理执行工作流](references/cleanup-execution.md)中的占用检查、应用内清理和复核步骤。技能由运行它的 Agent 或调度器调用。

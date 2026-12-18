@@ -113,6 +113,47 @@ class CleanupAndShortcutTests(unittest.TestCase):
                 self.assertEqual(Path(result["trash_path"]), trash / cache.name)
                 self.assertFalse(cache.exists())
 
+    def test_dingtalk_and_lark_discover_only_rebuildable_subdirectories(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            support = Path("Data/Library/Application Support")
+            dingtalk = root / "Library/Containers/5ZSL2CJU2T.com.dingtalk.mac" / support / "DingTalkMac"
+            lark = root / "Library/Containers/com.bytedance.macos.feishu" / support / "LarkShell"
+            font_cache = dingtalk / "iconfonts/dingicon/0.1.104"
+            code_cache = lark / "CodeCache/14.7.173.25"
+            gpu_cache = lark / "aha/users/global/profile_global/GPUCache"
+            chat_resources = dingtalk / "user_v3/resource_cache"
+            sdk_storage = lark / "sdk_storage"
+            for directory in (font_cache, code_cache, gpu_cache, chat_resources, sdk_storage):
+                directory.mkdir(parents=True)
+
+            candidates = {item.path: item for item in caches.candidates(root)}
+            self.assertEqual(candidates[font_cache].app, "dingtalk")
+            self.assertEqual(candidates[code_cache].app, "lark")
+            self.assertEqual(candidates[gpu_cache].app, "lark")
+            self.assertNotIn(chat_resources, candidates)
+            self.assertNotIn(sdk_storage, candidates)
+            (code_cache / "IndexedDB").mkdir()
+            with patch.object(caches, "run") as run:
+                result = caches.inspect(candidates[code_cache], root, True)
+                self.assertEqual(result["reason"], "unexpected_cache_layout")
+                run.assert_not_called()
+
+    def test_dingtalk_and_lark_processes_defer_execution(self):
+        for app, process in (
+            ("dingtalk", "/Applications/DingTalk.app/Contents/MacOS/DingTalk"),
+            ("lark", "/Applications/Lark.app/Contents/MacOS/Lark"),
+        ):
+            with self.subTest(app=app), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp).resolve()
+                path = root / "cache"
+                path.mkdir()
+                item = caches.Candidate(app, path)
+                responses = [CompletedProcess([], 0, "4 path", ""), CompletedProcess([], 0, process, "")]
+                with patch.object(caches, "run", side_effect=responses):
+                    self.assertEqual(caches.inspect(item, root, True)["status"], "deferred")
+                    self.assertTrue(path.is_dir())
+
     def test_running_application_defers_cache_cleanup(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()

@@ -12,11 +12,18 @@ import sys
 CACHE_CONTENTS = frozenset({"Cache_Data", "No_Vary_Search", ".DS_Store"})
 CODE_CACHE_CONTENTS = frozenset({"js", "wasm", ".DS_Store"})
 NPM_CONTENTS = frozenset({"content-v2", "index-v5", "tmp", ".DS_Store"})
+DINGTALK_ICON_FILE = re.compile(r"(?:dingicon\.ttf|\.DS_Store)")
+VERSION_DIRECTORY = re.compile(r"\d+(?:\.\d+){1,3}")
+LARK_USER = re.compile(r"(?:[a-f0-9]{32}|global)")
+LARK_CODE_FILE = re.compile(r"(?:\d+|\.DS_Store)")
+GPU_CACHE_FILE = re.compile(r"(?:data_\d+|f_[a-f0-9]+|index|\.DS_Store)")
 WECHAT_PROFILE = re.compile(r"(?:multitab|webview|web_shell|game)(?:_[a-f0-9]{32})?")
 APP_PROCESSES = {
     "codex": re.compile(r"/(?:ChatGPT|Codex)(?: \([^/]+\))?\.app/|/CodexCLI\.app/"),
     "wechat": re.compile(r"/(?:WeChat|微信|WeChatAppEx|WeChatHelper)\.app/"),
     "wework": re.compile(r"/(?:企业微信|WeWork|WeCom)\.app/"),
+    "dingtalk": re.compile(r"/(?:DingTalk(?:Mac)?|钉钉)\.app/", re.IGNORECASE),
+    "lark": re.compile(r"/(?:Lark|Feishu|飞书)\.app/", re.IGNORECASE),
     "vscode": re.compile(r"/Visual Studio Code(?: - Insiders)?\.app/"),
     "npm": re.compile(r"(?mi)^\s*(?:\S*/)?(?:npm|npx)(?:\s|$)|(?:^|[ /])(?:npm|npx)-cli\.js\b"),
 }
@@ -27,6 +34,14 @@ class Candidate:
     app: str
     path: Path
     content_names: frozenset[str] | None = None
+    content_pattern: re.Pattern[str] | None = None
+
+
+def named_directories(root, pattern):
+    if root.is_dir() and root.resolve() == root:
+        for path in sorted(root.iterdir()):
+            if pattern.fullmatch(path.name):
+                yield path
 
 
 def candidates(home):
@@ -35,11 +50,23 @@ def candidates(home):
     wework = home / "Library/Containers/com.tencent.WeWorkMac/Data/Documents/cefcache/Default"
     wechat = home / "Library/Containers/com.tencent.xinWeChat/Data/Library/Caches/profiles"
     groups = [("codex", base) for base in bases] + [("wework", wework)]
-    if wechat.is_dir() and wechat.resolve() == wechat:
-        groups.extend(("wechat", base) for base in sorted(wechat.iterdir()) if WECHAT_PROFILE.fullmatch(base.name))
+    groups.extend(("wechat", base) for base in named_directories(wechat, WECHAT_PROFILE))
     for app, base in groups:
         yield Candidate(app, base / "Cache", CACHE_CONTENTS)
         yield Candidate(app, base / "Code Cache", CODE_CACHE_CONTENTS)
+    dingtalk = home / "Library/Containers/5ZSL2CJU2T.com.dingtalk.mac/Data/Library/Application Support/DingTalkMac"
+    for folder in named_directories(dingtalk / "iconfonts/dingicon", VERSION_DIRECTORY):
+        yield Candidate("dingtalk", folder, content_pattern=DINGTALK_ICON_FILE)
+
+    lark = home / "Library/Containers/com.bytedance.macos.feishu/Data/Library/Application Support/LarkShell"
+    for folder in named_directories(lark / "CodeCache", VERSION_DIRECTORY):
+        yield Candidate("lark", folder, content_pattern=LARK_CODE_FILE)
+    for cache_name in ("GraphiteDawnCache", "GrShaderCache", "ShaderCache"):
+        yield Candidate("lark", lark / cache_name, content_pattern=GPU_CACHE_FILE)
+    for user in named_directories(lark / "aha/users", LARK_USER):
+        for profile in ("profile_explorer", "profile_main", "profile_global"):
+            yield Candidate("lark", user / profile / "GPUCache", content_pattern=GPU_CACHE_FILE)
+
     yield Candidate("vscode", home / "Library/Application Support/Code/CachedExtensionVSIXs")
     yield Candidate("npm", home / ".npm/_cacache", NPM_CONTENTS)
 
@@ -66,6 +93,10 @@ def inspect(candidate, home, apply):
         return dict(row, status="skipped", reason="path_is_not_a_plain_directory")
     if candidate.content_names is not None and any(item.name not in candidate.content_names for item in path.iterdir()):
         return dict(row, status="skipped", reason="unexpected_cache_layout")
+    if candidate.content_pattern is not None:
+        if any(not item.is_file() or item.is_symlink() or not candidate.content_pattern.fullmatch(item.name)
+               for item in path.iterdir()):
+            return dict(row, status="skipped", reason="unexpected_cache_layout")
     measurement = run("/usr/bin/du", "-xsk", str(path))
     if measurement.returncode or measurement.stderr or not measurement.stdout:
         return dict(row, status="skipped", reason="measurement_failed")
