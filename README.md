@@ -57,7 +57,7 @@ python3 scripts/clean_macos_caches.py --app wework --app wechat
 python3 scripts/clean_macos_caches.py --app dingtalk --app lark
 ```
 
-定时任务每次应从新的扫描执行，使用[清理执行工作流](references/cleanup-execution.md)中的占用检查、应用内清理和复核步骤。技能由运行它的 Agent 或调度器调用。
+定时任务每次应重新扫描。企业微信、微信、钉钉和飞书优先用客户端的内置缓存入口，由 Agent 检查选项和清理后的结果。需要重启并重新登录的操作交由用户配合。具体路径和操作范围见[清理执行工作流](references/cleanup-execution.md)。
 
 `scan.py` 不会独立完成全部语义分析，服务也不是实时扫描器。重新扫描需重新采集证据、生成分析与报告。Windows 代码路径保留，但本衍生版本尚未经真实 Windows 环境端到端验证。
 
