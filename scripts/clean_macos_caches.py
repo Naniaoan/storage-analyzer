@@ -44,31 +44,45 @@ def named_directories(root, pattern):
                 yield path
 
 
-def candidates(home):
-    cache = home / "Library/Caches/Codex/Default"
-    bases = [cache, cache / "Partitions/codex-browser-app", cache / "Partitions/codex-mcp-app-sandbox%3Ashared"]
-    wework = home / "Library/Containers/com.tencent.WeWorkMac/Data/Documents/cefcache/Default"
-    wechat = home / "Library/Containers/com.tencent.xinWeChat/Data/Library/Caches/profiles"
-    groups = [("codex", base) for base in bases] + [("wework", wework)]
-    groups.extend(("wechat", base) for base in named_directories(wechat, WECHAT_PROFILE))
-    for app, base in groups:
+def browser_cache_candidates(app, bases):
+    for base in bases:
         yield Candidate(app, base / "Cache", CACHE_CONTENTS)
         yield Candidate(app, base / "Code Cache", CODE_CACHE_CONTENTS)
-    dingtalk = home / "Library/Containers/5ZSL2CJU2T.com.dingtalk.mac/Data/Library/Application Support/DingTalkMac"
-    for folder in named_directories(dingtalk / "iconfonts/dingicon", VERSION_DIRECTORY):
-        yield Candidate("dingtalk", folder, content_pattern=DINGTALK_ICON_FILE)
 
-    lark = home / "Library/Containers/com.bytedance.macos.feishu/Data/Library/Application Support/LarkShell"
-    for folder in named_directories(lark / "CodeCache", VERSION_DIRECTORY):
-        yield Candidate("lark", folder, content_pattern=LARK_CODE_FILE)
-    for cache_name in ("GraphiteDawnCache", "GrShaderCache", "ShaderCache"):
-        yield Candidate("lark", lark / cache_name, content_pattern=GPU_CACHE_FILE)
-    for user in named_directories(lark / "aha/users", LARK_USER):
-        for profile in ("profile_explorer", "profile_main", "profile_global"):
-            yield Candidate("lark", user / profile / "GPUCache", content_pattern=GPU_CACHE_FILE)
 
-    yield Candidate("vscode", home / "Library/Application Support/Code/CachedExtensionVSIXs")
-    yield Candidate("npm", home / ".npm/_cacache", NPM_CONTENTS)
+def app_candidates(home, app):
+    if app == "codex":
+        cache = home / "Library/Caches/Codex/Default"
+        bases = (cache, cache / "Partitions/codex-browser-app", cache / "Partitions/codex-mcp-app-sandbox%3Ashared")
+        yield from browser_cache_candidates(app, bases)
+    elif app == "wework":
+        base = home / "Library/Containers/com.tencent.WeWorkMac/Data/Documents/cefcache/Default"
+        yield from browser_cache_candidates(app, (base,))
+    elif app == "wechat":
+        root = home / "Library/Containers/com.tencent.xinWeChat/Data/Library/Caches/profiles"
+        yield from browser_cache_candidates(app, named_directories(root, WECHAT_PROFILE))
+    elif app == "dingtalk":
+        root = home / "Library/Containers/5ZSL2CJU2T.com.dingtalk.mac/Data/Library/Application Support/DingTalkMac"
+        for folder in named_directories(root / "iconfonts/dingicon", VERSION_DIRECTORY):
+            yield Candidate(app, folder, content_pattern=DINGTALK_ICON_FILE)
+    elif app == "lark":
+        root = home / "Library/Containers/com.bytedance.macos.feishu/Data/Library/Application Support/LarkShell"
+        for folder in named_directories(root / "CodeCache", VERSION_DIRECTORY):
+            yield Candidate(app, folder, content_pattern=LARK_CODE_FILE)
+        for name in ("GraphiteDawnCache", "GrShaderCache", "ShaderCache"):
+            yield Candidate(app, root / name, content_pattern=GPU_CACHE_FILE)
+        for user in named_directories(root / "aha/users", LARK_USER):
+            for profile in ("profile_explorer", "profile_main", "profile_global"):
+                yield Candidate(app, user / profile / "GPUCache", content_pattern=GPU_CACHE_FILE)
+    elif app == "vscode":
+        yield Candidate(app, home / "Library/Application Support/Code/CachedExtensionVSIXs")
+    elif app == "npm":
+        yield Candidate(app, home / ".npm/_cacache", NPM_CONTENTS)
+
+
+def candidates(home, apps=None):
+    for app in APP_PROCESSES if apps is None else apps:
+        yield from app_candidates(home, app)
 
 
 def run(*args):
@@ -80,6 +94,40 @@ def disk_available():
     if result.returncode:
         return None
     return int(result.stdout.splitlines()[-1].split()[3]) * 1024
+
+
+def verify_trash_move(row, path, trash, info, stdout):
+    prefix = f'# Moved "{path}" to "'
+    reported = None
+    for line in stdout.splitlines():
+        if line.startswith(prefix) and line.endswith('"'):
+            destination = Path(line[len(prefix):-1])
+            if destination.parent == trash:
+                reported = destination
+            break
+
+    def matches(item):
+        try:
+            moved = item.lstat()
+        except FileNotFoundError:
+            return False
+        return (moved.st_dev, moved.st_ino) == (info.st_dev, info.st_ino)
+
+    if reported is not None:
+        row["reported_trash_path"] = str(reported)
+        try:
+            if matches(reported):
+                return dict(row, status="moved", trash_path=str(reported))
+        except OSError:
+            pass
+    try:
+        for item in trash.iterdir():
+            if matches(item):
+                return dict(row, status="moved", trash_path=str(item))
+    except OSError as error:
+        return dict(row, status="moved_unverified", reason="trash_destination_unreadable",
+                    verification_error=type(error).__name__)
+    return dict(row, status="moved_unverified", reason="trash_destination_unverified")
 
 
 def inspect(candidate, home, apply):
@@ -122,14 +170,7 @@ def inspect(candidate, home, apply):
     result = run("/usr/bin/trash", "-v", str(path))
     if result.returncode or path.exists():
         return dict(row, status="failed", reason="move_failed")
-    for item in (home / ".Trash").iterdir():
-        try:
-            moved = item.lstat()
-        except FileNotFoundError:
-            continue
-        if (moved.st_dev, moved.st_ino) == (info.st_dev, info.st_ino):
-            return dict(row, status="moved", trash_path=str(item))
-    return dict(row, status="failed", reason="trash_destination_unverified")
+    return verify_trash_move(row, path, home / ".Trash", info, result.stdout)
 
 
 def main():
@@ -142,20 +183,24 @@ def main():
     home = Path.home().resolve()
     before = disk_available()
     rows = []
-    for item in candidates(home):
-        if args.app and item.app not in args.app:
-            continue
+    for app in dict.fromkeys(args.app or APP_PROCESSES):
         try:
-            result = inspect(item, home, args.apply)
-        except (OSError, ValueError, subprocess.SubprocessError) as error:
-            result = {"app": item.app, "path": str(item.path), "status": "failed", "reason": type(error).__name__}
-        if result is not None:
-            rows.append(result)
+            for item in candidates(home, (app,)):
+                try:
+                    result = inspect(item, home, args.apply)
+                except (OSError, ValueError, subprocess.SubprocessError) as error:
+                    result = {"app": app, "path": str(item.path), "status": "failed", "reason": type(error).__name__}
+                if result is not None:
+                    rows.append(result)
+        except OSError as error:
+            rows.append({"app": app, "status": "skipped", "reason": "discovery_failed",
+                         "path": error.filename, "discovery_error": type(error).__name__})
     print(json.dumps({
         "mode": "apply" if args.apply else "dry-run",
         "available_before_bytes": before,
         "available_after_bytes": disk_available(),
         "moved_allocated_bytes": sum(row["allocated_bytes"] for row in rows if row["status"] == "moved"),
+        "moved_unverified_allocated_bytes": sum(row["allocated_bytes"] for row in rows if row["status"] == "moved_unverified"),
         "items": rows,
     }, ensure_ascii=False, indent=2))
 

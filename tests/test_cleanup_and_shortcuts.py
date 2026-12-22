@@ -1,5 +1,6 @@
-from contextlib import closing
+from contextlib import closing, redirect_stdout
 import http.client
+from io import StringIO
 import json
 from pathlib import Path
 from subprocess import CompletedProcess
@@ -112,6 +113,94 @@ class CleanupAndShortcutTests(unittest.TestCase):
                 self.assertEqual(result["status"], "moved")
                 self.assertEqual(Path(result["trash_path"]), trash / cache.name)
                 self.assertFalse(cache.exists())
+
+    def test_app_filter_does_not_discover_other_apps(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp).resolve()
+            with patch.object(caches, "named_directories", side_effect=PermissionError) as discover:
+                rows = list(caches.candidates(home, ("codex",)))
+                self.assertEqual(len(rows), 6)
+                self.assertTrue(all(row.app == "codex" for row in rows))
+                discover.assert_not_called()
+
+    def test_discovery_failure_does_not_abort_other_selected_apps(self):
+        with tempfile.TemporaryDirectory() as tmp, StringIO() as stdout:
+            home = Path(tmp).resolve()
+            with patch.object(caches, "named_directories", side_effect=PermissionError), \
+                    patch.object(caches, "disk_available", return_value=0), \
+                    patch.object(Path, "home", return_value=home), \
+                    patch.object(caches.sys, "platform", "darwin"), \
+                    patch.object(caches.sys, "argv", ["clean", "--app", "wechat", "--app", "codex"]), \
+                    patch.object(caches, "inspect", return_value=None) as inspect, redirect_stdout(stdout):
+                caches.main()
+            self.assertEqual(inspect.call_count, 6)
+            self.assertTrue(all(call.args[0].app == "codex" for call in inspect.call_args_list))
+            self.assertEqual(json.loads(stdout.getvalue())["items"][0]["reason"], "discovery_failed")
+
+    def test_trash_lookup_falls_back_to_the_reported_location(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp).resolve()
+            source = home / "Code Cache"
+            trash = home / ".Trash"
+            trash.mkdir()
+            destination = trash / "Code Cache 2"
+            destination.mkdir()
+            info = destination.lstat()
+            output = f'# Moved "{source}" to "{destination}"\n'
+            with patch.object(Path, "iterdir", side_effect=PermissionError) as listing:
+                row = caches.verify_trash_move({}, source, trash, info, output)
+            listing.assert_not_called()
+            self.assertEqual(row["status"], "moved")
+            self.assertEqual(row["trash_path"], str(destination))
+
+    def test_successful_move_with_unreadable_trash_remains_in_apply_report(self):
+        with tempfile.TemporaryDirectory() as tmp, StringIO() as stdout:
+            home = Path(tmp).resolve()
+            source = home / "Library/Caches/Codex/Default/Cache"
+            source.mkdir(parents=True)
+            trash = home / ".Trash"
+            trash.mkdir()
+            destination = trash / "Cache"
+            actual_lstat, actual_iterdir = Path.lstat, Path.iterdir
+
+            def lstat(path, *args, **kwargs):
+                if path == destination:
+                    raise PermissionError
+                return actual_lstat(path, *args, **kwargs)
+
+            def iterdir(path):
+                if path == trash:
+                    raise PermissionError
+                return actual_iterdir(path)
+
+            def command(*args):
+                program = Path(args[0]).name
+                if program == "du":
+                    return CompletedProcess(args, 0, "4 path", "")
+                if program == "ps":
+                    return CompletedProcess(args, 0, "/bin/sh", "")
+                if program == "lsof":
+                    return CompletedProcess(args, 1, "", "")
+                if program == "trash":
+                    source.rename(destination)
+                    return CompletedProcess(args, 0, f'# Moved "{source}" to "{destination}"\n', "")
+                raise AssertionError(args)
+
+            with patch.object(caches, "run", side_effect=command), \
+                    patch.object(caches, "disk_available", return_value=0), \
+                    patch.object(Path, "home", return_value=home), \
+                    patch.object(Path, "lstat", lstat), patch.object(Path, "iterdir", iterdir), \
+                    patch.object(caches.sys, "platform", "darwin"), \
+                    patch.object(caches.sys, "argv", ["clean", "--app", "codex", "--apply"]), redirect_stdout(stdout):
+                caches.main()
+            report = json.loads(stdout.getvalue())
+            self.assertFalse(source.exists())
+            self.assertTrue(destination.exists())
+            self.assertEqual(report["items"][0]["status"], "moved_unverified")
+            self.assertEqual(report["items"][0]["reason"], "trash_destination_unreadable")
+            self.assertEqual(report["items"][0]["reported_trash_path"], str(destination))
+            self.assertEqual(report["moved_allocated_bytes"], 0)
+            self.assertEqual(report["moved_unverified_allocated_bytes"], 4096)
 
     def test_dingtalk_and_lark_discover_only_rebuildable_subdirectories(self):
         with tempfile.TemporaryDirectory() as tmp:
